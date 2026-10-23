@@ -44,6 +44,12 @@ def cmd_file(args) -> None:
     run([(Path(args.video), args.prior)], options(args), log=log)
 
 
+def cmd_inspect(args) -> None:
+    from .inspect_card import inspect
+
+    inspect(Path(args.root), Path(args.out), max_media_per_folder=args.max_per_folder, log=log)
+
+
 def cmd_gui(args) -> None:
     from .gui import main as gui_main
 
@@ -66,6 +72,11 @@ def main(argv=None) -> None:
         if name == "file":
             p.add_argument("--prior", type=float, default=None, help="충격 시점 사전값(초)")
         p.set_defaults(fn=fn)
+    p = sub.add_parser("inspect", help="SD카드 인수 시험 보고서 (설계서 18.5)")
+    p.add_argument("root")
+    p.add_argument("--out", default="인수시험")
+    p.add_argument("--max-per-folder", type=int, default=12, help="폴더마다 형식을 측정할 영상 수")
+    p.set_defaults(fn=cmd_inspect)
     p = sub.add_parser("gui")
     p.add_argument("--out", default=None, help="결과 폴더 (기본: 문서\\platecap_결과)")
     p.set_defaults(fn=cmd_gui)
