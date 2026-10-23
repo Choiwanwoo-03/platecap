@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+sample_card/
+sample_out/
+*.onnx
+photo_card/
+photo_out/
+sample_out_model/
+dataset/
+aihub_plan.json
+*.tar
+platecap_out/
+runs/
