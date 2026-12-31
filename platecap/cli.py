@@ -45,9 +45,12 @@ def cmd_file(args) -> None:
 
 
 def cmd_inspect(args) -> None:
-    from .inspect_card import inspect
+    from .inspect_card import OutInsideCardError, inspect
 
-    inspect(Path(args.root), Path(args.out), max_media_per_folder=args.max_per_folder, log=log)
+    try:
+        inspect(Path(args.root), Path(args.out), max_media_per_folder=args.max_per_folder, log=log)
+    except OutInsideCardError as ex:
+        sys.exit(str(ex))
 
 
 def cmd_gui(args) -> None:

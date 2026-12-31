@@ -127,6 +127,8 @@ def mp4_boxes(path: Path, limit: int = 400) -> tuple[list[dict], str]:
             size, typ = struct.unpack(">I4s", hdr)
             hlen = 8
             if size == 1:
+                if pos + 16 > end:
+                    return f"{prefix}{typ!r} 확장 크기 헤더 잘림 (위치 {pos}, 남은 {end - pos})"
                 size = struct.unpack(">Q", f.read(8))[0]
                 hlen = 16
             elif size == 0:
@@ -167,6 +169,8 @@ def riff_chunks(path: Path, limit: int = 200) -> tuple[list[dict], str]:
         head = f.read(12)
         if head[:4] != b"RIFF":
             return out, "RIFF 아님"
+        if len(head) < 12:
+            return out, f"RIFF 헤더 잘림 ({len(head)}바이트)"
         total = path.stat().st_size
 
         def walk(start, end, prefix):
@@ -178,14 +182,31 @@ def riff_chunks(path: Path, limit: int = 200) -> tuple[list[dict], str]:
                 if cid in (b"LIST", b"RIFF"):
                     sub = f.read(4).decode("latin-1")
                     out.append({"path": f"{prefix}{name}:{sub}", "size": size})
-                    walk(pos + 12, pos + 8 + size, f"{prefix}{name}:{sub}/")
+                    walk(pos + 12, min(end, pos + 8 + size), f"{prefix}{name}:{sub}/")  # 잘린 파일은 크기가 끝을 넘는다
                 else:
                     out.append({"path": prefix + name, "size": size})
                 pos += 8 + size + (size & 1)
 
         walk(12, min(total, 8 + struct.unpack("<I", head[4:8])[0]), "")
         extra = total - (8 + struct.unpack("<I", head[4:8])[0])
-    return out, (f"RIFF 뒤에 {extra}바이트 추가 데이터" if extra > 0 else "")
+    if extra < 0:
+        return out, f"파일 잘림 (RIFF 크기보다 {-extra}바이트 모자람)"
+    return out, (f"RIFF 뒤에 {extra}바이트 추가 데이터" if extra else "")
+
+
+def container_structure(path: Path) -> dict | None:
+    """대표 파일의 상자/청크 요약. MP4·AVI가 아니면 None."""
+    ext = path.suffix.lower()
+    if ext in (".mp4", ".mov"):
+        boxes, msg = mp4_boxes(path)
+        vendor = {b["path"] for b in boxes if b["path"].split("/")[-1].encode("latin-1") not in MP4_STANDARD}
+        return {"boxes": [f"{b['path']} ({b['size']:,})" for b in boxes[:80]],
+                "track_handlers": mp4_track_handlers(path, boxes), "vendor_boxes": sorted(vendor), "note": msg}
+    if ext == ".avi":
+        chunks, msg = riff_chunks(path)
+        return {"boxes": [f"{c['path']} ({c['size']:,})" for c in chunks[:80]],
+                "track_handlers": [], "vendor_boxes": [], "note": msg}
+    return None
 
 
 # ---------------------------------------------------------------- 파일 수집
@@ -194,16 +215,26 @@ class FileRec:
     rel: str
     folder: str
     size: int
-    mtime: str
+    mtime: str | None  # 날짜 칸이 비었거나 깨져 읽을 수 없으면 None
     ts: str | None = None
     channel: str | None = None
     profile_match: bool = False
     media: MediaInfo | None = None
 
 
+def mtime_iso(t: float) -> str | None:
+    try:
+        return datetime.fromtimestamp(t).isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):  # Windows는 1970년 이전 값에서 OSError
+        return None
+
+
 def parse_ts(name: str, prof) -> tuple[datetime | None, str | None, bool]:
     if prof:
-        r = prof.parse_name(Path(name))
+        try:
+            r = prof.parse_name(Path(name))
+        except ValueError:  # 규칙에는 맞지만 없는 날짜
+            r = None
         if r:
             return r[0], r[1], True
     m = GENERIC_TS.search(name)
@@ -226,7 +257,7 @@ def timing_analysis(recs: list[FileRec]) -> dict:
         if r.ts and r.media and r.media.duration:
             by[(r.folder, r.channel)].append(r)
     gaps_all = []
-    for (folder, ch), rs in sorted(by.items()):
+    for (folder, ch), rs in sorted(by.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):  # 채널 미상은 None
         rs.sort(key=lambda r: r.ts)
         gaps = []
         for a, b in zip(rs, rs[1:]):
@@ -244,7 +275,7 @@ def timing_analysis(recs: list[FileRec]) -> dict:
     # 파일 수정 시각은 보통 녹화를 마치고 파일을 닫을 때 기록된다 (FAT, 2초 단위)
     diffs = []
     for r in recs:
-        if r.ts and r.media and r.media.duration:
+        if r.ts and r.mtime and r.media and r.media.duration:
             d = (datetime.fromisoformat(r.mtime) - datetime.fromisoformat(r.ts)).total_seconds()
             diffs.append(round(d - r.media.duration, 1))
     res["mtime_minus_name"] = diffs[:20]
@@ -305,7 +336,33 @@ def event_overlap(recs: list[FileRec], prof) -> list[dict]:
 
 
 # ---------------------------------------------------------------- 실행
+class OutInsideCardError(ValueError):
+    pass
+
+
+def out_inside_root(root: Path, out: Path) -> bool:
+    """out이 root와 같거나 그 안인지. 상대 경로, `..`, 대소문자, 링크·junction을 풀어서 본다."""
+    root, out = root.resolve(), out.resolve()
+    if out.is_relative_to(root):
+        return True
+    # `\\?\E:\`처럼 표기가 달라 문자열로는 못 잡는 경우. 아직 없는 폴더는 건너뛰고 상위 폴더를 비교한다.
+    for p in (out, *out.parents):
+        try:
+            if p.samefile(root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def inspect(root: Path, out: Path, max_media_per_folder: int = 12, thumbs_per_folder: int = 2, log=print) -> Path:
+    if out_inside_root(root, out):
+        raise OutInsideCardError(f"결과 폴더를 카드 안에 둘 수 없습니다: {out.resolve()}. --out으로 PC의 다른 폴더를 지정하세요.")
+    raw_log = log
+
+    def log(msg: str) -> None:  # 깨진 파일명을 출력하다 멈추지 않게 한다
+        raw_log(msg.encode("utf-8", "backslashreplace").decode("utf-8"))
+
     prof = detect_profile(root)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     dest = out / f"inspect_{stamp}"
@@ -333,7 +390,7 @@ def inspect(root: Path, out: Path, max_media_per_folder: int = 12, thumbs_per_fo
             ts, ch, matched = parse_ts(fn, prof)
             recs.append(FileRec(
                 rel=p.relative_to(root).as_posix(), folder=Path(rel_dir).parts[-1] if rel_dir != "." else ".",
-                size=st.st_size, mtime=datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                size=st.st_size, mtime=mtime_iso(st.st_mtime),
                 ts=ts.isoformat() if ts else None, channel=ch, profile_match=matched,
             ))
     log(f"영상 {len(recs)}개, 기타 파일 {len(others)}개")
@@ -349,17 +406,14 @@ def inspect(root: Path, out: Path, max_media_per_folder: int = 12, thumbs_per_fo
         for r in sample:
             r.media = media_info(root / r.rel)
         # 컨테이너 구조는 폴더마다 1개 파일
-        p = root / sample[-1].rel
-        if p.suffix.lower() in (".mp4", ".mov"):
-            boxes, msg = mp4_boxes(p)
-            handlers = mp4_track_handlers(p, boxes)
-            vendor = sorted({b["path"] for b in boxes if b["path"].split("/")[-1].encode("latin-1") not in MP4_STANDARD})
-            structure[folder] = {"file": sample[-1].rel, "boxes": [f"{b['path']} ({b['size']:,})" for b in boxes[:80]],
-                                 "track_handlers": handlers, "vendor_boxes": vendor, "note": msg}
-        elif p.suffix.lower() == ".avi":
-            chunks, msg = riff_chunks(p)
-            structure[folder] = {"file": sample[-1].rel, "boxes": [f"{c['path']} ({c['size']:,})" for c in chunks[:80]],
-                                 "track_handlers": [], "vendor_boxes": [], "note": msg}
+        rel = sample[-1].rel
+        try:
+            st = container_structure(root / rel)
+        except Exception as ex:  # 읽기 실패는 보고서에 남긴다
+            log(f"컨테이너 구조 분석 실패 {rel}: {ex}")
+            st = {"boxes": [], "track_handlers": [], "vendor_boxes": [], "note": f"분석 실패: {ex}"}
+        if st:
+            structure[folder] = {"file": rel, **st}
         # 사람 확인용 첫/마지막 프레임
         for r in sample[-thumbs_per_folder:]:
             dur = r.media.duration if r.media else None
@@ -390,8 +444,10 @@ def inspect(root: Path, out: Path, max_media_per_folder: int = 12, thumbs_per_fo
         "event_overlap": overlap, "channel_pairs": dict(pairs),
         "files": [asdict(r) for r in recs],
     }
-    (dest / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-    (dest / "report.md").write_text(render_md(data, recs, prof), encoding="utf-8")
+    # 깨진 파일명에는 UTF-8로 쓸 수 없는 글자가 있을 수 있어 \udc80 꼴로 남긴다
+    (dest / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str),
+                                      encoding="utf-8", errors="backslashreplace")
+    (dest / "report.md").write_text(render_md(data, recs, prof), encoding="utf-8", errors="backslashreplace")
     log(f"보고서: {dest / 'report.md'}")
     return dest
 
