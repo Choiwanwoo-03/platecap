@@ -30,6 +30,16 @@ curl.exe -L -o models\lp_yolov11n.onnx https://huggingface.co/morsetechlab/yolov
 - 진행률은 전체/현재 이벤트 두 줄로 표시하고, 완료 후 **리포트 열기**가 활성화된다. 처리 중 카드가 빠지면 중단한다.
 - 결과 폴더 기본값은 `문서\platecap_결과`이며 카드 안은 지정할 수 없다. 설정은 `%APPDATA%\platecap\settings.json`.
 
+### 인수 시험 (블랙박스 도착 당일)
+
+절차: [docs/인수시험_절차.md](docs/인수시험_절차.md)
+
+```powershell
+.venv\Scripts\python.exe -m platecap inspect E:\ --out 인수시험
+```
+
+카드를 읽기만 하고 `인수시험\inspect_<시각>\`에 보고서(`report.md`, `report.json`)와 첫·마지막 프레임 그림을 만든다. 폴더 구조, 코덱·해상도·fps·길이, MP4 상자/AVI 청크 구조(제조사 G센서·GPS 데이터 위치 후보), 파일명 시각 규칙(연속 파일 간격·수정 시각·내장 생성 시각), 이벤트-주행 파일 겹침, 전후방 짝을 측정한다.
+
 ### 명령줄
 
 ```powershell
@@ -101,6 +111,7 @@ curl.exe -L -o models\lp_yolov11n.onnx https://huggingface.co/morsetechlab/yolov
 | `runner.py` | 카드/폴더 단위 처리, 처리 기록으로 중복 방지, 진행률·중단 | 8 |
 | `carddetect.py` | 이동식 드라이브 삽입 감지 (Windows API) | 8 |
 | `gui.py` | tkinter GUI | 8 |
+| `inspect_card.py` | SD카드 인수 시험 보고서 | 18.5 |
 | `cli.py` | 명령줄 | 5 |
 
 | 도구 (`tools/`) | 역할 |

@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import struct
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -54,11 +58,29 @@ def road_texture(w: int, h: int, rng) -> np.ndarray:
     return tex
 
 
+def name_time(path: Path) -> datetime:
+    m = re.search(r"(\d{8})_(\d{6})", path.name)
+    return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+
+
 def encoder(path: Path, w: int, h: int, bitrate: str):
+    created = name_time(path).strftime("%Y-%m-%dT%H:%M:%S")
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-",
-           "-c:v", "libx264", "-preset", "veryfast", "-b:v", bitrate, "-pix_fmt", "yuv420p", str(path)]
+           "-c:v", "libx264", "-preset", "veryfast", "-b:v", bitrate, "-pix_fmt", "yuv420p",
+           "-metadata", f"creation_time={created}", str(path)]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+
+def dashcam_finalize(path: Path, dur: float, rng) -> None:
+    """실제 블랙박스 파일처럼 꾸민다: 제조사 G센서 상자(가상 'gsen')를 끝에 붙이고,
+    파일 수정 시각을 녹화 종료 시각(파일명 시각 + 길이)으로 맞춘다. 파일명 = 녹화 시작 규칙."""
+    n = int(dur * 10)
+    payload = rng.normal(0, 0.05, (n, 3)).astype(">f4").tobytes()
+    with open(path, "ab") as f:
+        f.write(struct.pack(">I4s", 8 + len(payload), b"gsen") + payload)
+    end = (name_time(path) + timedelta(seconds=dur)).timestamp()
+    os.utime(path, (end, end))
 
 
 def make_clip(path: Path, w: int, h: int, dur: float, impact: float | None, plate: np.ndarray | None, seed: int):
@@ -105,6 +127,7 @@ def make_clip(path: Path, w: int, h: int, dur: float, impact: float | None, plat
         enc.stdin.write(frame.tobytes())
     enc.stdin.close()
     enc.wait()
+    dashcam_finalize(path, dur, rng)
     if path.stem.endswith("_F"):
         # 10fps 샘플 시각에 맞춘 정답만 저장. 번호판이 없는 클립은 빈 목록.
         frames = [{"t": round(t, 3), "boxes": [b]} for t, b in gt if abs(t * 10 - round(t * 10)) < 1e-6]
@@ -116,12 +139,16 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--width", type=int, default=1280)
     a = ap.parse_args()
-    w, h = a.width, a.width * 9 // 16
+    # 후방·축소 영상(절반 크기)도 yuv420p 인코딩이 되도록 4의 배수로 맞춘다
+    w = a.width // 4 * 4
+    h = (w * 9 // 16) // 4 * 4
     root = Path(a.out)
     for d in ("Driving", "Driving_Shock", "Parking", "Parking_Shock", "Manual", "Safety_Box"):
         (root / d).mkdir(parents=True, exist_ok=True)
     plate = plate_image("12가3456")
     # 이벤트 클립 30초 전에 시작한 일반 주행 파일 (충격 전 15초 확보용 이어붙이기 검증)
+    # 그 앞에 끊김 없이 이어지는 파일 하나 더 (인수 시험 도구의 연속성 분석 검증)
+    make_clip(root / "Driving/REC_20261101_101430_F.MP4", w // 2, h // 2, 30, None, None, 5)
     make_clip(root / "Driving/REC_20261101_101500_F.MP4", w, h, 30, None, None, 4)
     make_clip(root / "Driving_Shock/REC_20261101_101530_F.MP4", w, h, 20, 10.0, plate, 1)
     make_clip(root / "Driving_Shock/REC_20261101_101530_R.MP4", w // 2, h // 2, 20, 10.0, None, 2)
