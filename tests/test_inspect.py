@@ -155,6 +155,19 @@ def test_out_beside_card_allowed(tmp_path, sub):
     assert snapshot(card) == before
 
 
+@pytest.mark.parametrize("prefix", ["", pytest.param("\\\\?\\", marks=pytest.mark.skipif(os.name != "nt", reason="Windows 경로 표기"))])
+def test_out_leaving_card_through_missing_folder(tmp_path, prefix):
+    """카드 안의 없는 폴더를 거쳐 밖으로 나가는 경로. 중간 폴더를 카드에 만들면 안 된다."""
+    card = make_card(tmp_path / "card", {"Driving/REC_20261101_101500_F.MP4": OK_MP4})
+    before = snapshot(card)
+    out = Path(prefix + os.path.join(str(card), "없는폴더", "..", "..", "out"))
+    try:
+        run_inspect(card, out)
+    finally:
+        assert snapshot(card) == before
+    assert len(list((tmp_path / "out").glob("inspect_*/report.md"))) == 1
+
+
 # ---------------------------------------------------------------- 파일 하나 때문에 보고서를 잃지 않는다
 def test_mixed_channel_names(tmp_path, monkeypatch):
     card = make_card(tmp_path / "card", {f"Driving/{n}": OK_MP4 for n in (
@@ -185,10 +198,61 @@ def test_extended_size_ok(tmp_path):
 @pytest.mark.parametrize("data", [
     b"RIFF\x10",  # 크기 칸이 잘림
     b"RIFF" + struct.pack("<I", 1000) + b"AVI " + b"LIST" + struct.pack("<I", 900) + b"movi" + b"00dc\0",  # LIST 안에서 잘림
-])
+], ids=["riff-header", "in-list"])
 def test_truncated_avi(tmp_path, data):
     card = make_card(tmp_path / "card", {"Driving/REC_20261101_101500_F.MP4": OK_MP4, "Etc/20261101_101600.avi": data})
     assert "잘림" in run_inspect(card, tmp_path / "out")["structure"]["Etc"]["note"]
+
+
+def chunk(cid: bytes, body: bytes, size: int | None = None) -> bytes:
+    return cid + struct.pack("<I", len(body) if size is None else size) + body
+
+
+@pytest.mark.parametrize("body, where", [
+    (chunk(b"LIST", b"movi" + b"00dc\0", 900), "LIST:movi"),                                  # LIST가 파일 끝을 넘음
+    (chunk(b"LIST", b"movi" + chunk(b"00dc", b"ab", 900)), "LIST:movi/00dc"),                 # 청크가 부모 끝을 넘음
+    (chunk(b"LIST", b"hdrl" + chunk(b"LIST", b"strl", 40)) + chunk(b"idx1", b"\0" * 64), "LIST:hdrl/LIST:strl"),
+    (chunk(b"idx1", b"ab", 900), "idx1"),
+    (chunk(b"LIST", b"movi" + b"00dc\0"), "LIST:movi/"),                                      # 청크 헤더가 중간에 끝남
+    (chunk(b"LIST", b"", 0) + chunk(b"idx1", b""), "LIST"),                                   # 종류 4바이트가 없음
+], ids=["list-eof", "chunk-parent", "list-parent", "leaf-eof", "header", "list-type"])
+def test_riff_inner_overrun(tmp_path, body, where):
+    """바깥 RIFF 크기는 맞고 안쪽만 잘린 AVI도 비고에 남긴다."""
+    card = make_card(tmp_path / "card", {"Etc/20261101_101600.avi": chunk(b"RIFF", b"AVI " + body)})
+    note = run_inspect(card, tmp_path / "out")["structure"]["Etc"]["note"]
+    assert note.startswith(where) and "잘림" in note
+
+
+def test_riff_odd_chunk_ok(tmp_path):
+    p = tmp_path / "a.avi"
+    p.write_bytes(chunk(b"RIFF", b"AVI " + chunk(b"LIST", b"movi" + chunk(b"00dc", b"abc") + b"\0") + chunk(b"idx1", b"abc")))
+    chunks, msg = riff_chunks(p)
+    assert [c["path"] for c in chunks] == ["LIST:movi", "LIST:movi/00dc", "idx1"] and msg == ""
+
+
+def box(typ: bytes, body: bytes, size: int | None = None) -> bytes:
+    return struct.pack(">I4s", 8 + len(body) if size is None else size, typ) + body
+
+
+@pytest.mark.parametrize("data, where", [
+    (box(b"moov", box(b"trak", b"", 900)), "moov/"),                    # 파일 끝을 넘음
+    (box(b"moov", box(b"trak", b"", 12)) + OK_MP4, "moov/"),            # 부모 끝만 넘음
+    (box(b"moov", box(b"mdat", b"", 1)) + b"\0" * 32, "moov/"),         # 확장 크기 칸이 부모 끝을 넘음
+    (box(b"moov", b"\0" * 5) + OK_MP4, "moov/"),                        # 상자 헤더가 중간에 끝남
+    (box(b"moov", box(b"meta", b"\0\0")) + OK_MP4, "moov/"),            # version/flags 4바이트가 잘림
+], ids=["eof", "parent", "ext-size", "header", "meta"])
+def test_mp4_inner_overrun(tmp_path, data, where):
+    p = tmp_path / "a.mp4"
+    p.write_bytes(data)
+    assert mp4_boxes(p)[1].startswith(where)
+
+
+def test_mp4_short_hdlr(tmp_path):
+    """짧은 hdlr에서 다음 상자의 바이트를 트랙 종류로 읽지 않는다."""
+    p = tmp_path / "a.mp4"
+    p.write_bytes(box(b"moov", box(b"trak", box(b"mdia", box(b"hdlr", b"\0" * 4) + box(b"free", b"abcdefgh")))))
+    boxes, _ = mp4_boxes(p)
+    assert inspect_card.mp4_track_handlers(p, boxes) == ["?"]
 
 
 def test_unreadable_structure(tmp_path, monkeypatch):
@@ -213,6 +277,20 @@ def test_mtime_out_of_range(tmp_path, monkeypatch):
     monkeypatch.setattr(inspect_card, "media_info", lambda p: MediaInfo(duration=60.0))
     d = run_inspect(card, tmp_path / "out")
     assert len(d["files"]) == 1 and d["timing"]["groups"][0]["n"] == 1
+
+
+@pytest.mark.parametrize("t", [float("inf"), float("nan"), 1e20])
+def test_mtime_iso_unreadable(t):
+    assert inspect_card.mtime_iso(t) is None
+
+
+def test_mtime_none(tmp_path, monkeypatch):
+    """OS와 상관없이, 수정 시각을 읽지 못한 파일은 수정 시각 비교에서만 빠진다."""
+    card = make_card(tmp_path / "card", {"Driving/REC_20261101_101500_F.MP4": OK_MP4})
+    monkeypatch.setattr(inspect_card, "mtime_iso", lambda t: None)
+    monkeypatch.setattr(inspect_card, "media_info", lambda p: MediaInfo(duration=60.0))
+    t = run_inspect(card, tmp_path / "out")["timing"]
+    assert t["groups"][0]["n"] == 1 and t["mtime_minus_name"] == []
 
 
 def test_undecodable_file_name(tmp_path):

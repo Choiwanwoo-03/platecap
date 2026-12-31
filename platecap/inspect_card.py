@@ -139,6 +139,8 @@ def mp4_boxes(path: Path, limit: int = 400) -> tuple[list[dict], str]:
             out.append({"path": prefix + name, "size": size, "offset": pos})
             if typ in MP4_CONTAINERS and depth < 8:
                 body = pos + hlen + (4 if typ == b"meta" else 0)  # meta는 version/flags 4바이트
+                if hlen < size and pos + size < body:
+                    return f"{prefix}{name}/ version/flags 잘림 (위치 {pos}, 크기 {size})"
                 msg = walk(f, body, pos + size, prefix + name + "/", depth + 1)
                 if msg:
                     return msg
@@ -153,18 +155,23 @@ def mp4_boxes(path: Path, limit: int = 400) -> tuple[list[dict], str]:
 
 
 def mp4_track_handlers(path: Path, boxes: list[dict]) -> list[str]:
-    """각 trak의 hdlr handler_type (vide/soun/meta/text/sbtl 등)."""
+    """각 trak의 hdlr handler_type (vide/soun/meta/text/sbtl 등). 상자가 짧아 읽을 수 없으면 "?"."""
     res = []
     with open(path, "rb") as f:
         for b in boxes:
             if b["path"].endswith("trak/mdia/hdlr"):
+                if b["size"] < 20:
+                    res.append("?")
+                    continue
                 f.seek(b["offset"] + 8 + 8)  # header + version/flags + pre_defined
                 res.append(f.read(4).decode("latin-1"))
     return res
 
 
 def riff_chunks(path: Path, limit: int = 200) -> tuple[list[dict], str]:
+    """AVI 청크 목록. 반환: ([{path, size}], 이상 메시지). 안쪽 청크는 처음 잘린 곳만 적는다."""
     out: list[dict] = []
+    cuts: list[str] = []
     with open(path, "rb") as f:
         head = f.read(12)
         if head[:4] != b"RIFF":
@@ -179,19 +186,26 @@ def riff_chunks(path: Path, limit: int = 200) -> tuple[list[dict], str]:
                 f.seek(pos)
                 cid, size = struct.unpack("<4sI", f.read(8))
                 name = cid.decode("latin-1")
-                if cid in (b"LIST", b"RIFF"):
-                    sub = f.read(4).decode("latin-1")
-                    out.append({"path": f"{prefix}{name}:{sub}", "size": size})
-                    walk(pos + 12, min(end, pos + 8 + size), f"{prefix}{name}:{sub}/")  # 잘린 파일은 크기가 끝을 넘는다
-                else:
-                    out.append({"path": prefix + name, "size": size})
+                is_list = cid in (b"LIST", b"RIFF")
+                if is_list and size >= 4:
+                    name += ":" + f.read(4).decode("latin-1")
+                if pos + 8 + size > end or (is_list and size < 4):
+                    cuts.append(f"{prefix}{name} 청크 잘림 (위치 {pos}, 크기 {size}, 남은 {end - pos - 8})")
+                out.append({"path": prefix + name, "size": size})
+                if is_list:
+                    walk(pos + 12, min(end, pos + 8 + size), f"{prefix}{name}/")
                 pos += 8 + size + (size & 1)
+            if pos < end and len(out) < limit:
+                cuts.append(f"{prefix} 청크 헤더 잘림 (위치 {pos}, 남은 {end - pos})")
 
         walk(12, min(total, 8 + struct.unpack("<I", head[4:8])[0]), "")
         extra = total - (8 + struct.unpack("<I", head[4:8])[0])
+    notes = cuts[:1]
     if extra < 0:
-        return out, f"파일 잘림 (RIFF 크기보다 {-extra}바이트 모자람)"
-    return out, (f"RIFF 뒤에 {extra}바이트 추가 데이터" if extra else "")
+        notes.append(f"파일 잘림 (RIFF 크기보다 {-extra}바이트 모자람)")
+    elif extra:
+        notes.append(f"RIFF 뒤에 {extra}바이트 추가 데이터")
+    return out, "; ".join(notes)
 
 
 def container_structure(path: Path) -> dict | None:
@@ -341,8 +355,8 @@ class OutInsideCardError(ValueError):
 
 
 def out_inside_root(root: Path, out: Path) -> bool:
-    """out이 root와 같거나 그 안인지. 상대 경로, `..`, 대소문자, 링크·junction을 풀어서 본다."""
-    root, out = root.resolve(), out.resolve()
+    """out이 root와 같거나 그 안인지. out은 resolve()한 경로여야 한다 (상대 경로, `..`, 링크·junction)."""
+    root = root.resolve()
     if out.is_relative_to(root):
         return True
     # `\\?\E:\`처럼 표기가 달라 문자열로는 못 잡는 경우. 아직 없는 폴더는 건너뛰고 상위 폴더를 비교한다.
@@ -356,8 +370,9 @@ def out_inside_root(root: Path, out: Path) -> bool:
 
 
 def inspect(root: Path, out: Path, max_media_per_folder: int = 12, thumbs_per_folder: int = 2, log=print) -> Path:
+    out = out.resolve()  # 검사한 경로에 그대로 쓴다. 원래 표기로 만들면 `카드/없는폴더/../..`에서 카드에 폴더가 생길 수 있다
     if out_inside_root(root, out):
-        raise OutInsideCardError(f"결과 폴더를 카드 안에 둘 수 없습니다: {out.resolve()}. --out으로 PC의 다른 폴더를 지정하세요.")
+        raise OutInsideCardError(f"결과 폴더를 카드 안에 둘 수 없습니다: {out}. --out으로 PC의 다른 폴더를 지정하세요.")
     raw_log = log
 
     def log(msg: str) -> None:  # 깨진 파일명을 출력하다 멈추지 않게 한다
